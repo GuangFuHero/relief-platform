@@ -1,0 +1,1103 @@
+# ER Diagram
+
+> Updated to match alembic migrations.
+> RBAC section replaced to match capability RBAC v1 — roles/permissions + teams + work zones,
+> dropping the legacy Group/Policy engine.
+> Keyword search added the `search_text` generated column and its trigram
+> index to every searchable table.
+> Split into three diagrams below — the single combined diagram had grown too
+> large to read at a glance.
+> `stations` gained its own `contact_name`/`contact_email`/`contact_phone` columns and
+> `photos.ref_type='ticket'` was renamed to `'geometry'` (now covers both tickets and
+> stations via `base_geometries.uuid`).
+> `stations` gained `operational_status`/`status_changed_at` and `ticket_tasks` gained
+> `completed_at`, backing the analytics dashboard's station freshness-trend and ticket
+> time-to-completion metrics.
+> Project settings + disaster-scoped dynamic fields + account activity added by feature 013
+>. `project_settings` lives in the Identity diagram:
+> it is a deployment-wide settings row, not a geospatial or ticket entity.
+>
+> Identity switching moved the team from the user onto the
+> grant row: `users.team_uuid` is gone.
+> Synced against `app/models/` and `alembic/versions/`: added the two tables
+> that had shipped without ever being drawn (`notifications`, `station_update_suggestions`),
+> `ticket_tasks.canceled_at` (the backlog-drain counterpart to `completed_at`), and two
+> constraints that existed only in migrations — `uq_crowd_sourcing_user_item` and the
+> `ix_work_zones_geometry` GIST index.
+> `briefing_templates` / `briefings` (行前通知, migration `c3f0a1b2d4e6`) drawn in §3a of the
+> Identity diagram, alongside the feature landing.
+> `stations.confidence_score` / `stations.priority_score` / `ticket_tasks.confidence_score`
+> dropped: half-implemented columns no code path ever wrote, so
+> every row held NULL.
+> Feature 018 (2026-09-09) closed the disaster vocabulary and gave tickets
+> their own dynamic fields: new `disaster_types` master table (Identity diagram),
+> `ticket_property_config` + `ticket_disaster_details` (Tickets diagram),
+> `tickets.disaster_type` → `disaster_types text[]` plus two reporter triage columns, five
+> space columns on `secondary_locations`, and a `data_type` vocabulary shared by all three
+> config tables (`text`/`long_text`/`number`/`boolean`/`single_select`/`multi_select`).
+> `station_property_config` / `task_property_config` / the three new tables joined
+> AUDITED_TABLES at the same time — the two config tables had been unaudited since they
+> existed.
+> Building maps (2026-10-02): new `building_maps`, a `base_geometries` subtype (Geospatial
+> diagram), and the `building_map_ticket_map` join table (Tickets diagram); `building_maps`
+> joined AUDITED_TABLES.
+> 互助地圖 area types (2026-10-04): `closure_areas` became `hazardous_zones` and the
+> standalone `work_zones` became `team_zones`, both joined-table children of a new
+> `area_polygons` table under `base_geometries`. 標示區 (`mark_zone`) is a third kind with no
+> table of its own, and `team_zone_assign.zone_uuid` now points at `team_zones`.
+> Dedup fast layer (migration `d4c8b1e07a92`): `duplicate_pairs` and
+> `dedup_audit_events` in their own diagram, plus two geography GIST indexes on
+> `base_geometries` for candidate lookup.
+> Drafts (migration `209c4375c3e1`): `published_at`, `published_by` and
+> `updated_by` on `announcements` and `briefings`.
+> 3NF fixes (migration `197c174410bd`): `user_role_assign.role_kind` and its
+> CHECK, composite FK and `roles` unique key replaced by two triggers; `ticket_tasks` gained
+> `ck_ticket_tasks_stamps_match_status`; `secondary_locations` gained `user_input_address` and
+> `remainder`, and `full_address` became a generated column.
+
+Tables that are owned by one diagram but referenced from another appear there as a
+PK-only stub (name + `uuid PK` only, no other columns) so relationship arrows have
+something to point at without duplicating the full column list:
+
+| Table                 | Home diagram | Also appears (stub) in |
+|------------------------|--------------|--------------------------|
+| `users`                | Identity     | Geospatial, Tickets     |
+| `base_geometries`      | Geospatial   | Tickets                 |
+| `team_zones`           | Geospatial   | Identity                |
+| `secondary_locations`  | Geospatial   | Tickets                 |
+| `building_maps`        | Geospatial   | Tickets                 |
+
+Note: `secondary_locations.pole_photo_uuid` is a FK to `photos` (home: Tickets), but —
+matching the original combined diagram — it's documented only as a column comment, not
+drawn as a relationship arrow, so `photos` doesn't need a stub in the Geospatial diagram.
+`audit_logs.table_name`/`row_id` can reference a row in any table across all three
+diagrams; it's a generic mutation trail (string column, no per-table FK), so it isn't
+drawn as a relationship to every domain.
+
+## 1. Identity, Auth & RBAC
+
+Users, login/contact methods, capability-based RBAC (roles/permissions/teams/work
+zones), the audit trail, announcements, the in-app notification feed, and pre-departure
+notices (行前通知). Self-contained — no cross-domain stubs needed (nothing here depends on
+Geospatial or Tickets).
+
+```mermaid
+erDiagram
+
+%% ==========================
+%% 1. Core Identity
+%% ==========================
+users {
+    uuid uuid PK
+    string name "display nickname, not the login id, not unique"
+    string real_name "nullable, String(100) — written on approving a join request; back office only"
+    float credibility_score
+    timestamp last_login_at "nullable"
+    timestamp last_activity_at "nullable, written on refresh-token rotation"
+    timestamp created_at
+    timestamp updated_at
+    timestamp delete_at
+}
+
+user_identities {
+    uuid uuid PK
+    uuid user_uuid FK "indexed"
+    string provider "password/google/line, String(20)"
+    string provider_subject "nullable, String(255)"
+    string password_hash "nullable, String(512), only when provider=password"
+    timestamp created_at
+}
+%% UNIQUE(provider, provider_subject) -- uq_identity_provider_subject
+%% UNIQUE(user_uuid, provider)        -- uq_identity_user_provider
+users ||--o{ user_identities : "logs in via"
+
+user_contacts {
+    uuid uuid PK
+    uuid user_uuid FK "indexed"
+    string type "email/phone, String(10)"
+    string value "normalized (lowercase email / E.164 phone), String(320)"
+    boolean verified "default false"
+    timestamp verified_at "nullable"
+    timestamp created_at
+}
+%% UNIQUE(type, value)      -- uq_contact_type_value (email/phone double as global login identifier)
+%% UNIQUE(user_uuid, type)  -- uq_contact_user_type
+users ||--o{ user_contacts : "reachable at"
+
+%% ==========================
+%% 2. RBAC v1 — capability-based roles/permissions + teams + work zones
+%% Drop-and-replace of the legacy Group/Policy engine. Capability keys are
+%% decoupled from DB tables; grants are additive/union with no deny.
+%% ==========================
+
+%% Functional role. kind = platform or team. A user holds the platform `user` role plus at most
+%% one other platform role, and any number of team identities — one row of
+%% user_role_assign each.
+roles {
+    uuid uuid PK
+    string name "UNIQUE, String(50)"
+    string kind "platform/team, String(10)"
+}
+%% TRIGGER roles_kind_in_use_trigger -- BEFORE UPDATE OF kind: refuses a change of kind while any
+%% user_role_assign row holds the role (check_violation, constraint ck_roles_kind_in_use).
+
+%% Capability catalog — one row per capability key (e.g. ticket.view, work_zone.assign).
+permissions {
+    uuid uuid PK
+    string key "UNIQUE, String(80), e.g. ticket.view"
+    string description "nullable, String(255)"
+}
+
+%% Role → permission grant, carrying the data-boundary scope.
+role_permission_assign {
+    uuid uuid PK
+    uuid role_uuid FK "FK to roles, indexed"
+    uuid permission_uuid FK "FK to permissions, indexed"
+    string scope "none/own/team/gov/ngo/zone/all, String(10), default none"
+}
+%% UNIQUE(role_uuid, permission_uuid) -- uq_role_perm
+roles ||--o{ role_permission_assign : "grants"
+permissions ||--o{ role_permission_assign : "granted via"
+
+%% One identity: a role granted to a user, for a team when the role is team-kind. Exactly
+%% one identity is active per request, named by the access token's `act` claim.
+user_role_assign {
+    uuid uuid PK
+    uuid user_uuid FK "FK to users, indexed"
+    uuid role_uuid FK "FK to roles, indexed"
+    uuid team_uuid FK "nullable, FK to teams, indexed — NULL for platform grants"
+}
+%% UNIQUE(user_uuid, role_uuid, team_uuid) -- uq_user_role. Includes team: holding the same
+%% role in two teams is two identities, which the old (user, role) key would have rejected.
+%% UNIQUE(user_uuid, role_uuid) WHERE team_uuid IS NULL -- uq_user_role_platform. Postgres
+%% does not compare NULLs in a UNIQUE, so this partial index is what stops duplicate
+%% platform grants.
+%% TRIGGER user_role_assign_check_kind_trigger -- BEFORE INSERT OR UPDATE OF role_uuid, team_uuid:
+%% reads the role's kind (SELECT … FOR SHARE) and raises check_violation, constraint name
+%% ck_ura_role_team_kind, when a platform grant carries a team or a team grant carries none.
+%% A CHECK cannot read roles.kind, and copying it onto the grant was a second copy of the fact.
+users ||--o{ user_role_assign : "holds identity"
+roles ||--o{ user_role_assign : "assigned to"
+teams ||--o{ user_role_assign : "scopes the identity"
+
+%% User → permission direct grant (per-user override, additive/union with roles).
+user_permission_assign {
+    uuid uuid PK
+    uuid user_uuid FK "FK to users, indexed"
+    uuid permission_uuid FK "FK to permissions, indexed"
+    uuid team_uuid FK "nullable, FK to teams, indexed — the identity this grant applies to"
+    string scope "none/own/team/gov/ngo/zone/all, String(10), default none"
+}
+%% UNIQUE(user_uuid, permission_uuid, team_uuid) -- uq_user_perm  (widened by
+%% feature 010): one direct grant per (user, permission, identity); dedup keeps the widest
+%% scope. UNIQUE(user_uuid, permission_uuid) WHERE team_uuid IS NULL -- uq_user_perm_platform
+%% closes the same NULL hole as on user_role_assign.
+users ||--o{ user_permission_assign : "directly granted"
+permissions ||--o{ user_permission_assign : "granted to user"
+teams ||--o{ user_permission_assign : "scopes the grant"
+
+%% A citizen applying to become back-office staff. `government` / `ngo` name the type
+%% of team the reviewer will place them in, not a role; `data_auditor` is the platform
+%% role. Approval adds the grant beside `user` rather than replacing it; only a
+%% data_auditor application can be approved yet. reason/contact are the applicant's own words and
+%% often name their unit and phone, so only they and role_request.review holders read them.
+role_requests {
+    uuid uuid PK
+    uuid created_by FK "FK to users, indexed — the applicant"
+    string requested_role "government/ngo/data_auditor, String(20), CHECK"
+    string reason "text, CHECK length <= 500"
+    string contact "nullable, text, CHECK length <= 100 — older rows only; no longer written"
+    string status "pending/approved/rejected/withdrawn, String(20), CHECK, default pending"
+    string review_note "nullable, text, CHECK length <= 500 — the reviewer's reply, shown to the applicant"
+    uuid reviewed_by FK "nullable, FK to users; stays NULL when the applicant withdraws"
+    uuid granted_role_uuid FK "nullable, FK to roles — what approval handed out"
+    uuid granted_team_uuid FK "nullable, FK to teams — the team approval joined or founded"
+    uuid team_uuid FK "nullable, FK to teams, indexed — the existing team a member request asks for (026)"
+    string new_team_name "nullable, String(100) — the team a new-team application founds (026)"
+    uuid invite_uuid FK "nullable, FK to team_invites — the invite a member request came through (026)"
+    string applicant_name "nullable, String(100) — snapshot at submit"
+    string applicant_phone "nullable, String(20) — the account's verified phone at submit"
+    string applicant_email "nullable, String(320)"
+    timestamp closed_at "nullable, when it left pending — approved, rejected or withdrawn"
+    timestamp created_at
+    timestamp updated_at
+    timestamp delete_at "unused"
+}
+%% UNIQUE(created_by) WHERE status = 'pending' -- uq_role_requests_one_pending: one pending
+%% application per account, invite scans included, so two tabs submitting at once still leave one
+%%.
+%% INDEX: ix_role_requests_status_created_at ON (status, created_at) -- the review queue, oldest first
+%% INDEX: ix_role_requests_team_pending ON (team_uuid, created_at) WHERE status = 'pending' -- a team's queue
+%% CHECK ck_role_requests_target: government/ngo name exactly one of team_uuid / new_team_name; data_auditor
+%% neither (older rows name neither and carry no phone). CHECK ck_role_requests_invite: an invite
+%% only with a team.
+%% Audited (AUDITED_TABLES): submitting, withdrawing and deciding are all in audit_logs.
+users ||--o{ role_requests : "applies"
+users |o--o{ role_requests : "reviews"
+roles |o--o{ role_requests : "granted by approval"
+teams |o--o{ role_requests : "asked for / granted"
+team_invites |o--o{ role_requests : "came through"
+
+%% Invite links: anyone signed in may use one, any number of times, for 24 hours.
+%% The link carries `token`, never `uuid`. Both times are database defaults; validity is
+%% `expires_at > now()` in the query. No revoke, extend or usage columns.
+team_invites {
+    uuid uuid PK
+    string token "String(32), UNIQUE — secrets.token_urlsafe(24)"
+    uuid team_uuid FK "FK to teams, indexed"
+    uuid created_by FK "FK to users"
+    timestamp created_at "default now()"
+    timestamp expires_at "default now + interval '24 hours'"
+}
+%% Audited (AUDITED_TABLES).
+teams ||--o{ team_invites : "invites to"
+users ||--o{ team_invites : "issues"
+
+%% --------------------------
+%% 2a. Teams & Team Zones (the documented one-team-per-user rule superseded)
+%% --------------------------
+%% Organisation (gov/ngo). Membership is NOT a column on users any more — a person belongs
+%% to a team by holding a team-kind grant naming it, so one person can be in several
+%% teams and hold a different role in each.
+teams {
+    uuid uuid PK
+    string name "String(100)"
+    string type "gov/ngo, String(10)"
+    string status "String(20), default active, CHECK active/suspended — suspended switches its identities off"
+    string tax_id "nullable, String(8), 統一編號 (UBN)"
+    string contact_name "nullable, String(100) — own members and super admins via GET /admin/teams"
+    string contact_phone "nullable, String(20)"
+    timestamp created_at
+    timestamp updated_at
+    timestamp delete_at "nullable"
+}
+
+%% Stub — full definition (責任區, a child of area_polygons) in the Geospatial diagram below
+team_zones {
+    uuid uuid PK
+}
+
+%% Team ↔ team zone assignment. A team's `zone` scope = resources whose geometry falls
+%% inside a team zone assigned to it (ST_Contains). Only team_zones can be assigned,
+%% so a hazardous or mark zone never grants scope.
+team_zone_assign {
+    uuid uuid PK
+    uuid team_uuid FK "FK to teams, indexed"
+    uuid zone_uuid FK "FK to team_zones, indexed"
+    timestamp created_at "when the delegation was made"
+    uuid assigned_by FK "FK to users, who delegated it"
+}
+%% UNIQUE(team_uuid, zone_uuid) -- uq_team_zone
+%% created_at/assigned_by are denormalised from audit_logs for cheap display; audit_logs
+%% remains the source of truth for delegation history, including removals.
+teams ||--o{ team_zone_assign : "assigned zones"
+team_zones ||--o{ team_zone_assign : "assigned to teams"
+users ||--o{ team_zone_assign : "assigned by"
+
+%% ==========================
+%% 3. Audit Log, Announcements, Notifications & Pre-Departure Notices
+%% ==========================
+audit_logs {
+    uuid uuid PK
+    string table_name "table that was mutated"
+    string action "INSERT/UPDATE/DELETE"
+    uuid row_id "PK of the mutated row"
+    jsonb old_values "nullable"
+    jsonb new_values "nullable"
+    uuid user_uuid "nullable, logical ref to users (no DB FK)"
+    string client_ip "nullable"
+    jsonb context "nullable, snapshot of the identity the change was made under"
+    timestamp created_at
+}
+%% context stores role/team NAMES, not just uuids: a role can be renamed or hard-deleted,
+%% so a uuid alone may no longer resolve when the trail is read months later. Written by
+%% the audit trigger itself, which is replaced in the same migration that adds the column.
+%% INDEX ix_audit_logs_team_uuid ON ((COALESCE(new_values, old_values) ->> 'team_uuid')) -- the team view of
+%% GET /admin/audit-logs.
+%% Dashed = non-identifying logical reference; user_uuid is a plain UUID column, not an
+%% enforced FK. table_name/row_id can point at any table in any of the domain diagrams —
+%% audit_logs is a generic mutation trail, not modeled with per-table FKs.
+users ||..o{ audit_logs : "acted (logical)"
+
+announcements {
+    uuid uuid PK
+    uuid created_by FK "FK to users"
+    uuid updated_by FK "nullable, FK to users; last to create, edit, activate or deactivate it; NULL once that account is gone (mock reseed)"
+    timestamp published_at "nullable; NULL = draft (never activated), else when it last went live"
+    uuid published_by FK "nullable, FK to users; who last activated it"
+    boolean active
+    text placement "admin_page / public_page / all (both); default all; enum enforced in GraphQL, not DB"
+    text content
+    timestamp created_at
+    timestamp updated_at
+    timestamp delete_at
+}
+%% UNIQUE(active) WHERE active AND delete_at IS NULL AND placement IN ('public_page', 'all')
+%%   -- uq_announcements_live_public_page: at most one live announcement on the site
+%% UNIQUE(active) WHERE active AND delete_at IS NULL AND placement <> 'public_page'
+%%   -- uq_announcements_live_admin_page: at most one on the admin portal
+%% One on `all` counts on both pages. Publishing takes down the live ones it overlaps.
+users ||--o{ announcements : "authors"
+users ||--o{ announcements : "last updated"
+users ||--o{ announcements : "last published"
+
+%% In-app notification feed — one row per (recipient, event), not one per event.
+%% NotificationService.dispatch fans an event out over a resolved recipient list and
+%% always drops the actor from it, so nobody is notified of their own action.
+%% type values: announcement_published, zone_assigned, zone_unassigned, team_member_added,
+%%   ticket_task_moderation_update, task_assignment_created, task_assignment_removed, task_claimed,
+%%   task_full, task_recruiting_stopped, task_deleted, ticket_deleted, resource_station_updated,
+%%   station_assigned, station_unassigned, station_suggestion_created,
+%%   station_suggestion_adopted, station_suggestion_adopted_edited, station_suggestion_not_adopted,
+%%   dedup_review_pending,
+%%   dedup_task_merged, dedup_task_canceled, dedup_ticket_merged, dedup_ticket_updated,
+%%   dedup_ticket_contact_changed,
+%%   role_request_submitted, role_request_approved, role_request_rejected, team_suspended,
+%%   ticket_audit_issue
+%% (team_suspended goes to everyone in a team a super admin suspends)
+%% (The five dedup_* after dedup_review_pending are sent once a reviewer resolves a pair card)
+%% (ticket_task_status_update is gone: a need's status is no longer edited by hand)
+%% (dedup_flag_ticket / dedup_flag_station are gone: nothing could set is_duplicate, so they never
+%%  fired. dedup_review_pending replaces them, one per submission that leaves pair cards)
+notifications {
+    uuid uuid PK
+    uuid recipient_uuid FK "FK to users, ON DELETE CASCADE"
+    uuid actor_uuid FK "nullable, FK to users, ON DELETE SET NULL; NULL = system-triggered"
+    string type "String(50), see the value list above"
+    string priority "urgent/high/medium/info, String(20), default medium"
+    string ref_type "nullable, String(50): announcement/work_zone/team/ticket/ticket_task/station/station_suggestion/role_request"
+    uuid ref_uuid "nullable, uuid of the ref_type row — no DB FK, same polymorphic pattern as photos"
+    string title "String(200)"
+    text body
+    jsonb params "nullable; the values the type's sentence names, keys per type below; NULL on older rows"
+    boolean read "default false; CHECK read = (read_at IS NOT NULL)"
+    timestamp read_at "nullable"
+    timestamp created_at
+    timestamp updated_at
+    timestamp delete_at
+}
+%% ref_type/ref_uuid keep the frontend URL out of the row: the client resolves the target
+%% itself, so a route change doesn't invalidate stored notifications.
+%% station_suggestion_created refs the station (a property's suggestion, its parent station):
+%% the reviewer opens the station. The outcome notices to the submitter ref the suggestion.
+%% params lets the client write each sentence itself; a row whose params is NULL shows title/body.
+%% Every key listed for a type is present, null when the row lacks the value
+%% (NotificationService.PARAM_KEYS enforces the list):
+%%   station_suggestion_created / _adopted / _adopted_edited / _not_adopted:
+%%     station_name, station_type, field (column code), property_name (null for a station field)
+%%   resource_station_updated: station_name, station_type, change ("created" | "status"),
+%%     property_name (the live-status property that changed; null when created)
+%%   station_assigned, station_unassigned: station_name, station_type, team_name
+%%   zone_assigned, zone_unassigned: zone_name, team_name
+%%   team_member_added: team_name, role (team role granted) · team_suspended: team_name
+%%   role_request_submitted: requested_role, team_name, new_team_name, applicant_name
+%%   role_request_approved: requested_role, team_name, new_team_name
+%%   role_request_rejected: requested_role, team_name, new_team_name, review_note
+%%   announcement_published: placement · dedup_review_pending: count
+%%   dedup_task_merged, dedup_ticket_contact_changed, dedup_ticket_updated: primary_title
+%%   dedup_task_canceled: primary_title, task_ticket ("secondary" | "primary")
+%%   dedup_ticket_merged: primary_title, secondary_title, absorbed_tasks, moved_tasks, canceled_tasks
+%%   ticket_deleted: ticket_title · ticket_audit_issue: ticket_title, recipient ("requester" | "volunteer")
+%%   task_deleted, task_assignment_created, task_assignment_removed, task_full,
+%%     task_recruiting_stopped: ticket_title, task_name
+%%   task_claimed: ticket_title, task_name, assignee_name, claimed, quantity (null when uncapped)
+%% INDEX: ix_notifications_recipient_unread  ON (recipient_uuid, read, delete_at) -- unread badge count
+%% INDEX: ix_notifications_recipient_created ON (recipient_uuid, created_at)      -- feed pagination
+users ||--o{ notifications : "receives"
+users ||--o{ notifications : "triggered (actor)"
+
+%% --------------------------
+%% 3a. Pre-Departure Notices (行前通知) — briefing templates and generated briefings
+%% --------------------------
+%% Admin-authored volunteer guidance, shaped like announcements: created_by, soft delete,
+%% and a public read (pre_departure.view is in PUBLIC_PERMS — a volunteer reads this to
+%% decide whether to show up, so it can't require an account).
+%% `state` is the deployment-lifecycle phase the material targets.
+briefing_templates {
+    uuid uuid PK
+    text content
+    jsonb tags "string array, server_default '[]'; free-form categorization (psychological/supply/disaster-type)"
+    string state "briefing 行前 / in_field 現場 / debrief 回程後, String(50), default briefing"
+    uuid created_by FK "FK to users, indexed"
+    timestamp created_at
+    timestamp updated_at
+    timestamp delete_at
+}
+users ||--o{ briefing_templates : "authors"
+
+%% A briefing generated from a template, or authored ad-hoc.
+briefings {
+    uuid uuid PK
+    uuid template_uuid FK "nullable, FK to briefing_templates, indexed"
+    text content
+    jsonb tags "string array, server_default '[]'"
+    string state "briefing/in_field/debrief, String(50), default briefing"
+    string status "draft/published/inactive, String(20), default draft, CHECK"
+    uuid created_by FK "FK to users, indexed"
+    uuid updated_by FK "nullable, FK to users; last to edit, publish or take it down; NULL once that account is gone (mock reseed)"
+    timestamp published_at "nullable; NULL exactly while status = draft (CHECK)"
+    uuid published_by FK "nullable, FK to users"
+    timestamp created_at
+    timestamp updated_at
+    timestamp delete_at
+}
+%% Each row is one version, and only a draft is editable. A state may hold several drafts but at
+%% most one published (live) row: UNIQUE (state) WHERE status = 'published' AND delete_at IS NULL.
+%% Publishing takes the live row down to inactive; so does takeDownBriefing, with no replacement.
+%% template_uuid is nullable because a briefing may be ad-hoc, and content/tags/state are
+%% COPIED at generation time rather than joined — so deleting or editing a template never
+%% rewrites briefings already sent out.
+%% `tags` is queried with JSONB containment (`tags @> '["x"]'`), not a join table, so the tag
+%% vocabulary grows without a migration.
+briefing_templates ||--o{ briefings : "generated from"
+users ||--o{ briefings : "authors"
+users ||--o{ briefings : "last updated"
+users |o--o{ briefings : "published"
+%% ==========================
+%% 4. Project Settings (the deployment's single global settings row)
+%% ==========================
+%% One deployment = one (possibly mixed-type) disaster. There is NO project /
+%% disaster_event entity and no event FK on tickets/stations/ticket_tasks, so RBAC scope,
+%% search and map queries are untouched. Audited: project_settings joins AUDITED_TABLES.
+%% No relationship arrows: disaster_types is matched against the config tables in the other
+%% two diagrams by string equality, not by FK.
+project_settings {
+    uuid uuid PK
+    string name "disaster name, e.g. 花蓮 0816"
+    string short_name "nullable, String(30); for the site's top bar, falls back to name"
+    string_array disaster_types "default '{}' — e.g. {landslide,flood}; drives which config rows apply"
+    timestamp started_at "nullable"
+    float map_center_lat "nullable; where the site's map opens"
+    float map_center_lng "nullable"
+    smallint map_zoom "nullable; 7 to 18"
+    timestamp created_at
+    timestamp updated_at
+}
+%% UNIQUE INDEX uq_project_settings_singleton ON project_settings ((true))
+%% CHECK ck_project_settings_map_view_all_or_none: the three map columns are all set or all NULL
+%% CHECK ck_project_settings_map_view_range: lat -90..90, lng -180..180, zoom 7..18 (as the admin API)
+%% -- single-row invariant on a constant expression: no magic UUID needed
+
+%% ==========================
+%% 5. Disaster Types (the vocabulary every disaster_types column is drawn from)
+%% ==========================
+%% Feature 013 deliberately left this open until the real set was
+%% known. Feature 018 closed it — as a TABLE, not an enum, so an operator can add a type
+%% through GraphQL when an unplanned disaster arrives without waiting for a deploy.
+%% No relationship arrows on purpose: `key` is referenced as a bare string by
+%% project_settings.disaster_types, tickets.disaster_types and all three *_property_config
+%% .disaster_types. Those are text[] columns, which cannot carry a FK — hence no rename
+%% endpoint, only `is_active` retirement (the same immutable-key rule).
+disaster_types {
+    uuid uuid PK
+    string key "UNIQUE, String(50), immutable lower-case code: flood/landslide/epidemic/radiation/fire/earthquake"
+    string label "String(50), display name, e.g. 水災"
+    boolean is_active "default true; false blocks new writes but keeps existing rows readable"
+}
+%% UNIQUE(key) -- uq_disaster_types_key
+%% Audited: changing the vocabulary re-scopes every dynamic field at once.
+```
+
+## 2. Geospatial & Stations
+
+Base geometries, secondary locations, map areas (hazardous / team / mark zones), stations, station properties,
+crowd-sourced ratings, and the user-suggestion → admin-review queue for station edits.
+`users` appears below as a PK-only stub for `created_by`/`user_uuid` references — full
+definition in the Identity diagram above.
+
+```mermaid
+erDiagram
+
+%% Stub — full definition in the Identity, Auth & RBAC diagram above
+users {
+    uuid uuid PK
+}
+
+%% ==========================
+%% Geospatial Base Data
+%% ==========================
+base_geometries {
+    uuid uuid PK
+    blob geometry "WKT/geo-binary"
+    timestamp created_at
+    timestamp updated_at
+    timestamp delete_at
+    string property_name "discriminator used for inheritance context"
+    uuid created_by FK
+}
+users ||--o{ base_geometries : "creates"
+
+%% ==========================
+%% Secondary Locations (address or pole reference)
+%% ==========================
+secondary_locations {
+    uuid uuid PK
+    uuid geometry_uuid FK "FK to base_geometries"
+    string location_type "address/pole"
+    string user_input_address "nullable, String(500) — the line as received with its outer whitespace trimmed, written only when an edit changes some other column of the row, so an edit that changes nothing visible keeps it; rows from before this column hold the parsed line, and a row left with parts and no line keeps NULL until a real edit"
+    string remainder "nullable, String(255) — what the parser could not place: the text after the 號 that is not a unit, or the whole line when nothing was recognized"
+    string full_address "nullable, String(255), GENERATED ALWAYS AS NULLIF(county+town+village+neighborhood+road+section+lane+alley+no+remainder, ''), STORED — the whole line without 樓/室"
+    string county "nullable, 縣市"
+    string town "nullable, 鄉鎮市區"
+    string village "nullable, 村里"
+    string neighborhood "nullable, String(10), 鄰 e.g. 3鄰"
+    string road "nullable, String(100), 路／街／大道"
+    string section "nullable, String(10), 段 e.g. 一段"
+    string lane "nullable, 巷 e.g. 469巷"
+    string alley "nullable, 弄 e.g. 1弄; a 衖/衕 after it stays inside, e.g. 3弄2衖"
+    string no "nullable, 號 e.g. 19號 / 19之1號"
+    string normalization_status "nullable, verified/pin_mismatch/unverified — set from the address token on every write"
+    string building_section "nullable, 樓棟／區域 e.g. A棟／東翼"
+    string floor "nullable, address only — free text: B1/1F/RF, never coerced to a number"
+    string room "nullable, address only — 房號／空間 e.g. 302, 樓梯間"
+    string space_description "nullable, 空間描述 e.g. 三房兩廳"
+    string victim_space "nullable, 求救者所在空間 e.g. 主臥衣櫃"
+    string access_status "nullable, accessible/restricted/inaccessible/unknown — a current observation, NOT a safety certification"
+    string landmark_note "nullable, 地標補充 — EXCLUDED from search_text"
+    string pole_id "nullable, pole only"
+    string pole_type "nullable, pole only"
+    uuid pole_photo_uuid FK "nullable, pole only, FK to photos (see Tickets diagram), ON DELETE SET NULL"
+    string pole_note "nullable, pole only — EXCLUDED from search_text (free-text note)"
+    string search_text "GENERATED ALWAYS AS county+town+road+section+lane+alley+no+floor+room+pole_id, STORED"
+}
+%% INDEX: ix_secondary_locations_search_text_trgm USING gin (search_text gin_trgm_ops)
+%% NOTE: the five feature-018 columns (building_section/space_description/victim_space/
+%% access_status/landmark_note) are deliberately NOT in search_text. Only stations
+%% are searchable through this table at all, and which room a trapped person is
+%% hiding in is not something to make findable by substring.
+%% NOTE: the address parts and remainder come from parsing user_input_address on every address write
+%% (parse_tw_address in app/core/address.py); full_address is built from them by the database, so
+%% nothing writes it. The parts cannot be a generated column of the input (the parser is Python):
+%% scripts/resplit_addresses.py re-parses every row, scripts/check_address_drift.py lists rows whose
+%% parts differ from a re-parse. village and neighborhood stay out of search_text so a search like
+%% 光復鄉糖廠街 still matches.
+%% NOTE: who may READ a row depends on the parent. A station's address is public (it is on the
+%% map already); a ticket's needs ticket.view_detail, and TicketType.secondaryLocation resolves to
+%% null without it.
+base_geometries ||--|| secondary_locations : "has secondary location"
+
+%% Inheritance: a drawn map area. Its geometry, on base_geometries, is always a
+%% Polygon or MultiPolygon, checked on write. Zone-scope checks use the base_geometries GIST index.
+area_polygons {
+    uuid uuid PK, FK "PK is also FK to base_geometries"
+    string name "String(100), nullable"
+    string note "nullable"
+    boolean is_public "default false; always true except for mark_zone; a guest sees no team_zone"
+}
+base_geometries ||--|| area_polygons : "inherits as"
+
+%% 危險區: a no-entry area, always public, never has a team.
+hazardous_zones {
+    uuid uuid PK, FK "PK is also FK to area_polygons"
+    string status "String(50), dangerous/block/etc"
+    string information_source "nullable"
+}
+area_polygons ||--|| hazardous_zones : "inherits as"
+
+%% 責任區: public with its teams' names to anyone signed in, never to a guest; the only area team_zone_assign can point at.
+team_zones {
+    uuid uuid PK, FK "PK is also FK to area_polygons"
+}
+area_polygons ||--|| team_zones : "inherits as"
+%% 標示區 (property_name 'mark_zone') has no table: it has no columns beyond area_polygons.
+%% A mark zone can be promoted to a hazardous zone; no other change of kind exists.
+
+%% Inheritance: Building Map inherits from base_geometries. An admin pins the building once,
+%% and tickets inside it are filed by floor and area. Its address is its secondary_locations
+%% row, with building_section/floor/room always empty.
+building_maps {
+    uuid uuid PK, FK "PK is also FK to base_geometries"
+    string name "String(100), sidebar title e.g. 光復國小圖書館"
+    int floors_above_ground "1..200, labels 1F..nF"
+    int floors_below_ground "0..20, default 0, labels B1..Bn"
+    jsonb floor_areas "default {}, floor label to area names, e.g. 1F: 閱覽室, 健身房"
+}
+base_geometries ||--|| building_maps : "inherits as"
+%% NOTE: polymorphic_identity = "building_map". Every building also has RF, and a ticket may leave
+%% the floor empty when unknown. A floor with areas also accepts 其他; a floor without areas takes
+%% a free-text room number. Checked on ticket create, not by the DB.
+
+%% Inheritance: Station inherits from base_geometries
+stations {
+    uuid uuid PK, FK "PK is also FK to base_geometries"
+    uuid child_station_uuid FK "nullable, FK to stations (this station is a child of the referenced station)"
+    string type "water/shelter/power/shower/toilet/transport/medical/cellular/charge/gas_station"
+    string name "nullable"
+    string description "nullable"
+    string op_hour
+    int level
+    string comment
+    string source "user/official (CHECK), NULL = not known; set from the creating identity"
+    string visibility "public/restricted/internal"
+    string verification_status "unverified/ai_verified/human_verified"
+    boolean is_duplicate
+    string dedup_group_id "nullable"
+    boolean is_temporary
+    timestamp expires_at "nullable"
+    boolean is_official "GENERATED from source = 'official'"
+    uuid updated_by FK "nullable, FK to users"
+    string contact_name "nullable, String(100), independent of tickets.contact_name"
+    string contact_email "nullable, String(100)"
+    string contact_phone "nullable, String(50)"
+    string operational_status "active/temporarily_closed/permanently_closed, String(20), default active, CHECK ck_stations_operational_status"
+    timestamp status_changed_at "nullable, stamped only when operational_status actually changes value"
+    string supply_status "nullable, public free text on what the station is short of"
+    timestamp supply_status_updated_at "nullable, stamped only when supply_status actually changes value"
+    string search_text "GENERATED ALWAYS AS left(name, 500) + left(description, 500), STORED"
+}
+%% INDEX: ix_stations_search_text_trgm USING gin (search_text gin_trgm_ops)
+%% NOTE: `comment` is deliberately NOT in search_text (free-text note)
+%% NOTE: contact_name/contact_email/contact_phone are PII and never enter search_text
+base_geometries ||--|| stations : "inherits as"
+stations ||--o{ stations : "has sub-stations (child_station_uuid → parent)"
+%% CONSTRAINT: If base_geometries.geometry is Point → child_station_uuid must be NULL (points cannot be parents)
+%% CONSTRAINT: If base_geometries.geometry is Polygon/MultiPolygon → child geometry must satisfy ST_Contains(parent.geometry, child.geometry)
+%% ENFORCEMENT: PostgreSQL trigger on stations INSERT/UPDATE
+
+%% ==========================
+%% Station Property
+%% ==========================
+station_properties {
+    uuid uuid PK
+    uuid station_uuid FK "refers to stations.uuid"
+    string property_type "facility/supply/service"
+    string property_name
+    timestamp created_at
+    uuid created_by FK
+    timestamp updated_at
+    int quantity "nullable"
+    string comment
+    string status "verified/pending/etc"
+    float weightings
+    timestamp delete_at
+    string search_text "GENERATED ALWAYS AS property_name, STORED"
+}
+%% INDEX: ix_station_properties_search_text_trgm USING gin (search_text gin_trgm_ops)
+%% NOTE: `comment` is deliberately NOT in search_text (free-text note)
+stations ||--|{ station_properties : "possesses"
+users ||--o{ station_properties : "defines"
+
+%% Property schema definitions per station type (lookup/config, keyed by type string, no hard FK)
+station_property_config {
+    uuid uuid PK
+    string station_type "matches stations.type"
+    string property_name
+    string data_type "text/long_text/number/boolean/single_select/multi_select"
+    json enum_options "nullable"
+    string unit "nullable, String(20), e.g. cm — number fields only"
+    string_array disaster_types "default '{}' — enabled for these disaster types; empty = all"
+    string label "nullable, display text; frontend falls back to property_name"
+    int sort_order "default 0, form field ordering"
+    boolean is_active "default true, disable switch"
+}
+%% UNIQUE(station_type, property_name) -- uq_station_property_config_key
+%% A row is shown when disaster_types is empty or intersects project_settings.disaster_types
+%% (project_settings lives in the Identity diagram).
+
+%% ==========================
+%% Station Update Suggestions (user proposal → admin review)
+%% ==========================
+%% One row per proposed change to a single field, with target_type/target_uuid addressing the
+%% target polymorphically (no DB FK, same mechanism as photos.ref_type/ref_uuid) so one queue
+%% covers both stations and their properties. Approving coerces new_value to the field's type
+%% and writes it through, rejecting leaves the target untouched, and either way the row is kept
+%% for audit.
+station_update_suggestions {
+    uuid uuid PK
+    string target_type "station/station_property, String(20)"
+    string target_uuid "uuid of the target row — no DB FK, polymorphic"
+    string field_name "String(100), the single field being changed"
+    string new_value "stored as text; coerced to the field's data type on approval"
+    string previous_value "nullable, the field's value at the last submit ('' for none)"
+    string comment "nullable, submitter's rationale"
+    string status "pending/approved/adopted_edited/not_adopted/rejected/revoked, String(20), default pending"
+    string review_note "nullable, reviewer's rationale"
+    uuid reviewed_by FK "nullable, FK to users; NULL until reviewed"
+    uuid created_by FK "FK to users; one pending row per (created_by, target_uuid, field_name)"
+    uuid merge_uuid FK "nullable, the merge that decided this row"
+    timestamp created_at
+    timestamp updated_at
+    timestamp delete_at
+}
+station_suggestion_merges {
+    uuid uuid PK
+    uuid station_uuid FK "FK to stations"
+    jsonb changes "[{target_type, target_uuid, field_name, before, after}] per applied field"
+    string review_note "nullable"
+    string status "applied/revoked, String(20)"
+    uuid reviewed_by FK "nullable, FK to users; always set by a merge, NULL once the reviewer's account is gone (mock reseed)"
+    uuid revoked_by FK "nullable, FK to users"
+    timestamp revoked_at "nullable"
+    timestamp created_at
+    timestamp updated_at
+    timestamp delete_at
+}
+users ||--o{ station_update_suggestions : "suggests"
+users ||--o{ station_update_suggestions : "reviews"
+station_suggestion_merges ||--o{ station_update_suggestions : "decides"
+stations ||--o{ station_suggestion_merges : "merged into"
+users ||--o{ station_suggestion_merges : "merges / revokes"
+%% Dashed = logical reference; target_uuid is a plain column selected by target_type.
+stations ||..o{ station_update_suggestions : "target when target_type='station'"
+station_properties ||..o{ station_update_suggestions : "target when target_type='station_property'"
+
+%% ==========================
+%% Crowd Sourcing relationship
+%% ==========================
+crowd_sourcing {
+    uuid uuid PK
+    uuid station_uuid FK
+    uuid item_uuid FK "nullable"
+    uuid user_uuid FK
+    float user_credibility_score "snapshot at time of rating"
+    string rating "up/neutral/down"
+    timestamp created_at
+    timestamp updated_at
+    timestamp delete_at
+    int n_updates
+    float distance_from_geometry
+}
+%% UNIQUE(user_uuid, item_uuid) -- uq_crowd_sourcing_user_item: one rating per person per
+%% property; re-rating updates the row and bumps n_updates rather than inserting a second.
+%% Because item_uuid is nullable and Postgres treats NULLs as distinct, this does NOT
+%% constrain station-level (item_uuid IS NULL) ratings — those are deduped only by
+%% CrowdSourcingRepository.upsert, which matches on (user_uuid, item_uuid) in the app.
+users ||--o{ crowd_sourcing : "submits"
+
+%% The rating must belong to a station
+stations ||--o{ crowd_sourcing : "receives general/specific ratings"
+
+%% The rating MAY belong to a property (0 or 1 property per rating)
+%% |o on the left indicates the relationship is optional for the child (nullable FK)
+station_properties |o--o{ crowd_sourcing : "receives specific ratings (optional)"
+```
+
+## 3. Tickets, Tasks & Routes
+
+Tickets, photos, routes, and unified sub-tasks. `users`, `base_geometries`, and
+`secondary_locations` appear below as PK-only stubs for cross-domain references —
+full definitions in the Identity / Geospatial diagrams above.
+
+```mermaid
+erDiagram
+
+%% Stubs — full definitions in the Identity / Geospatial diagrams above
+users {
+    uuid uuid PK
+}
+base_geometries {
+    uuid uuid PK
+}
+secondary_locations {
+    uuid uuid PK
+}
+building_maps {
+    uuid uuid PK
+}
+
+%% ==========================
+%% Ticket Data
+%% ==========================
+%% Level 1 Inheritance: tickets inherits from base_geometries
+tickets {
+    uuid uuid PK, FK "FK to base_geometries"
+    string title
+    string description
+    string contact_name
+    string contact_email "nullable"
+    string contact_phone "nullable"
+    string status "pending/in_progress/completed/canceled/archived"
+    string priority "low/medium/high/critical"
+    string task_type "search_rescue/medical_support/fire_response/supply_delivery/etc"
+    string audit_status "no_audit/need_audit/audited/audit_issue, default no_audit, CHECK in set; public"
+    string audit_note "nullable; CHECK non-blank when audit_status = audit_issue"
+    timestamp audited_at "nullable, when the last verdict was given; kept after content voids it"
+    uuid audited_by FK "nullable FK to users, who gave the last verdict"
+    jsonb audited_content "nullable, the ticket's content as the last verdict saw it"
+    string_array disaster_types "default '{}', references disaster_types.key by string; stored sorted+deduped"
+    string person_trapped_reported "nullable, String(20), yes/no/unknown — reporter's answer, NOT a medical judgement"
+    string immediate_danger_reported "nullable, String(20), yes/no/unknown — NOT a triage grade"
+    uuid replaced_by_uuid FK "nullable FK to tickets: the ticket a dedup resolve cancelled this one into"
+    string search_text "GENERATED ALWAYS AS title + left(description, 500), STORED"
+}
+%% INDEX: ix_tickets_search_text_trgm USING gin (search_text gin_trgm_ops)
+%% NOTE: contact_name/contact_email/contact_phone are PII and never enter search_text
+%% NOTE: a verdict (audited/audit_issue) holds for audited_content; once the ticket's content no
+%% longer matches it, audit_status goes back to no_audit. need_audit is set by the scan only.
+base_geometries ||--|| tickets : "inherits as general ticket"
+%% NOTE: polymorphic_identity = "request" (base_geometries.property_name stores "request" for ticket rows)
+%% NOTE: disaster_types is PLURAL — one incident is routinely two disasters at once
+%% (a typhoon brings 水災 and 土石流 to the same house). Sorted on write because
+%% ticket_analytics compares two tickets' arrays with `=`, which is order-sensitive.
+%% NOTE: person_trapped_reported/immediate_danger_reported are NULL when nobody was asked;
+%% 'unknown' means they were asked and could not say. The two are different facts.
+
+%% Which building map a ticket was filed under. ticket_uuid is the PK, so a ticket belongs to
+%% at most one building; the ticket keeps its own copy of the building's point and address.
+building_map_ticket_map {
+    uuid ticket_uuid PK, FK "FK to tickets"
+    uuid building_map_uuid FK "FK to building_maps"
+    timestamp created_at
+}
+%% INDEX: ix_building_map_ticket_map_building_map_uuid (building_map_uuid)
+building_maps ||--o{ building_map_ticket_map : "files"
+tickets ||--o| building_map_ticket_map : "filed under"
+
+photos {
+    uuid uuid PK
+    uuid ref_uuid FK "FK to base_geometries or secondary_locations"
+    string ref_type "geometry/pole"
+    string url "String(500); app-validated https + host only (services/photo.py), no DB constraint"
+    timestamp created_at
+    uuid created_by FK
+    timestamp updated_at
+    timestamp delete_at
+}
+%% INDEX: ix_photos_ref ON photos (ref_type, ref_uuid) -- supports polymorphic photo lookup
+%% ref_type='geometry': ref_uuid is a base_geometries.uuid — since tickets.uuid and
+%% stations.uuid ARE base_geometries.uuid (shared PK, joined-table inheritance), this one
+%% mechanism covers photos on both tickets and stations (renamed from 'ticket').
+%% ref_type='pole': ref_uuid is a secondary_locations.uuid, unchanged.
+base_geometries ||--o{ photos : "has photos (tickets and stations)"
+secondary_locations ||--o{ photos : "has pole photos"
+users ||--o{ photos : "uploads"
+
+%% ==========================
+%% Routes (links two geometries)
+%% ==========================
+routes {
+    uuid uuid PK
+    uuid origin_uuid FK "FK to base_geometries"
+    uuid destination_uuid FK "FK to base_geometries"
+}
+base_geometries ||--o{ routes : "is origin of"
+base_geometries ||--o{ routes : "is destination of"
+
+%% ==========================
+%% Ticket Tasks (unified sub-tasks)
+%% ==========================
+ticket_tasks {
+    uuid uuid PK
+    uuid ticket_uuid FK "FK to tickets"
+    uuid route_uuid FK "nullable FK to routes"
+    string task_type "rescue/supply/medical/hr"
+    string task_name
+    string task_description "nullable"
+    int quantity "nullable = no cap; at least 1, and required for every type but rescue"
+    string status "pending/fulfilled/canceled; in_progress only on rows from before that value was dropped"
+    string source "user/official for new tasks, from the creating identity; older rows gov/import"
+    string progress_note "nullable"
+    boolean is_duplicate
+    string dedup_group_id "nullable"
+    uuid merged_into_uuid FK "nullable FK to ticket_tasks: the need a dedup resolve folded this one into"
+    uuid created_by FK
+    timestamp completed_at "nullable, set exactly when status is 'fulfilled' (CHECK ck_ticket_tasks_stamps_match_status)"
+    timestamp canceled_at "nullable, set exactly when status is 'canceled' (same CHECK)"
+    timestamp recruiting_stopped_at "nullable, set when the requester stopped recruiting by hand"
+    timestamp created_at
+    timestamp updated_at
+    timestamp delete_at
+    string search_text "GENERATED ALWAYS AS task_name + left(task_description, 500), STORED"
+}
+%% A need's status moves only through the actions that own it: a claim filling it,
+%% giving a place back reopening it, stopping recruitment, deletion. Each stamps and CLEARS
+%% completed_at/canceled_at as status enters and leaves the state, because analytics plots a task
+%% on the day its timestamp gives and a re-opened task holding a stale completed_at would still
+%% read as finished. `updated_at` can't stand in — it moves on every edit — though rows predating
+%% the columns were backfilled from it. recruiting_stopped_at tells a stopped need from one that
+%% filled by itself: only the latter reopens when a place is given back.
+%% CHECK -- ck_ticket_tasks_stamps_match_status: (completed_at IS NOT NULL) = (status = 'fulfilled')
+%% AND (canceled_at IS NOT NULL) = (status = 'canceled'). The actions above keep it true; the
+%% database now refuses a row where they disagree.
+%% INDEX: ix_ticket_tasks_search_text_trgm USING gin (search_text gin_trgm_ops)
+%% NOTE: `progress_note` is deliberately NOT in search_text (free-text note)
+tickets ||--o{ ticket_tasks : "contains sub-tasks"
+routes |o--o{ ticket_tasks : "follows route (optional)"
+users ||--o{ ticket_tasks : "creates"
+
+%% Task Properties (EAV for type-specific details)
+task_properties {
+    uuid uuid PK
+    uuid task_uuid FK "FK to ticket_tasks"
+    string property_name
+    string property_value
+    int quantity "nullable, for supply items"
+    string status "nullable, for supply item tracking"
+    string comment "nullable"
+    timestamp created_at
+    timestamp updated_at
+    timestamp delete_at
+    string search_text "GENERATED ALWAYS AS property_name + left(property_value, 500), STORED"
+}
+%% INDEX: ix_task_properties_search_text_trgm USING gin (search_text gin_trgm_ops)
+%% NOTE: `comment` is deliberately NOT in search_text (free-text note)
+ticket_tasks ||--o{ task_properties : "has properties"
+
+%% Property schema definitions per task type (lookup/config, keyed by type string, no hard FK)
+task_property_config {
+    uuid uuid PK
+    string task_type "matches ticket_tasks.task_type"
+    string property_name
+    string data_type "text/long_text/number/boolean/single_select/multi_select"
+    json enum_options "nullable"
+    string unit "nullable, String(20), e.g. cm — number fields only"
+    string_array disaster_types "default '{}' — enabled for these disaster types; empty = all"
+    string label "nullable, display text; frontend falls back to property_name"
+    int sort_order "default 0, form field ordering"
+    boolean is_active "default true, disable switch"
+}
+%% UNIQUE(task_type, property_name) -- uq_task_property_config_key
+%% A row is shown when disaster_types is empty or intersects project_settings.disaster_types
+%% (project_settings lives in the Identity diagram).
+
+%% Disaster-specific ticket fields. Same idea as the two tables above, one
+%% axis fewer: for a ticket the disaster type IS the only dimension, so property_name alone
+%% is unique. That keeps the guarantee at full strength — `access_blocked` (水災 +
+%% 土石流) and `entrance_blocked` (火災 + 地震) are ONE row each and cannot drift apart.
+%% No sort_order: ordering is (property_name, uuid).
+ticket_property_config {
+    uuid uuid PK
+    string property_name "UNIQUE, String(100), immutable key"
+    string data_type "text/long_text/number/boolean/single_select/multi_select"
+    json enum_options "nullable, the choices for single_select/multi_select"
+    string unit "nullable, String(20), e.g. cm/mm — number fields only"
+    string_array disaster_types "default '{}' — enabled for these disaster types; empty = all"
+    string label "nullable, display text; frontend falls back to property_name"
+    string hint "nullable, String(200), guidance + safety text, e.g. 「不可為了量測進入危險區」"
+    boolean is_active "default true, disable switch"
+}
+%% UNIQUE(property_name) -- uq_ticket_property_config_key
+%% Scoped by the TICKET's own disaster_types, NOT project_settings: a deployment configured
+%% for {flood,landslide} must still render the fire fields on the one fire ticket that
+%% arrives. An EMPTY set returns only the universal rows, never all of them.
+
+%% The values. One row per selected value, so a multi_select is simply N rows and nothing
+%% has to JSON-encode on write or parse on read.
+ticket_disaster_details {
+    uuid uuid PK
+    uuid ticket_uuid FK "FK to tickets"
+    string property_name "String(100), matches ticket_property_config.property_name — string join, no FK"
+    string value "one selected value; numbers stored as text like task_properties.property_value"
+    timestamp created_at
+    timestamp updated_at
+    timestamp delete_at "nullable"
+}
+%% UNIQUE(ticket_uuid, property_name, value) -- uq_ticket_disaster_detail_value
+%% INDEX: ix_ticket_disaster_details_ticket_uuid
+%% NOTE: the uuid PK is a surrogate, NOT the natural composite — audit_trigger_func does
+%% `r_id := NEW.uuid` unconditionally, so a table without a uuid column raises on every write.
+%% NOTE: values are NEVER validated against ticket_property_config. These rows
+%% record what the reporter said; a field retired mid-form still stores.
+%% NOTE: no search_text — the values are enum tokens and measurements, and search keeps
+%% ticket detail off the public search surface anyway.
+tickets ||--o{ ticket_disaster_details : "has disaster field values"
+
+%% Task Assignments (who is working on each sub-task)
+task_assignments {
+    uuid uuid PK
+    uuid task_uuid FK "FK to ticket_tasks"
+    uuid actor_uuid FK "FK to users"
+    string role "nullable, String(100)"
+    string status "accepted/en_route/completed, String(20), default accepted; drives task progress = completed/quantity"
+    timestamp assigned_at
+    timestamp updated_at "stamp of last status change"
+}
+%% UNIQUE(task_uuid, actor_uuid) -- uq_assignment_task_actor (a person can't be linked to the same task twice; over-subscription = different people exceeding quantity)
+ticket_tasks ||--o{ task_assignments : "assigned to"
+users ||--o{ task_assignments : "works on"
+```
+
+## 4. Dedup Pair Cards & Audit Events
+
+What the duplicate check records. A pair card is one verdict about two entities; an audit
+event is one decision about a pair or a hint. Both tables serve tickets, ticket tasks and
+stations: `entity_kind` says which table the paired uuids point at, so those columns carry no
+FK (one column cannot FK to whichever table a row names). The fast layer writes
+`ticket_task` and `station` cards. The slow-layer tables (groups, rule versions) do not exist
+yet, so `duplicate_group_uuid` / `rule_version_uuid` are plain uuid columns until they land.
+
+```mermaid
+erDiagram
+
+%% Stub — full definition in the Identity diagram above
+users {
+    uuid uuid PK
+}
+
+duplicate_pairs {
+    uuid uuid PK
+    text entity_kind "ticket / ticket_task / station"
+    uuid low_uuid "the smaller uuid of the pair, so a pair always lands on one row; no FK"
+    uuid high_uuid "the larger uuid; no FK"
+    uuid duplicate_group_uuid "nullable, slow layer, no FK yet"
+    uuid rule_version_uuid "nullable, slow layer, no FK yet"
+    numeric similarity "nullable, Numeric(5,4) in 0..1; NULL on a manual card"
+    jsonb evidence "nullable, the engine's opaque verdict data; shape depends on engine_version"
+    text method "fast_rule / slow_vector / slow_hybrid / manual"
+    text engine_version "nullable only when method = manual, e.g. fast-v4"
+    text source_layer "fast / slow / manual / system"
+    text status "dup_ignored / suggested / confirmed_duplicate / not_duplicate (event types say confirmed / rejected)"
+    jsonb reason "nullable"
+    text hint_outcome "nullable, ignored_hint / accepted_hint"
+    boolean rescan_needed "default false"
+    timestamp rescanned_at "nullable"
+    uuid reviewed_by FK "nullable, FK to users"
+    timestamp reviewed_at "nullable"
+    timestamp created_at
+    timestamp updated_at
+    timestamp delete_at "nullable, soft delete keeps an overturned verdict"
+}
+%% CHECK low_uuid < high_uuid -- ck_duplicate_pairs_order
+%% CHECK method = 'manual' OR engine_version IS NOT NULL -- ck_duplicate_pairs_engine_version
+%% UNIQUE(entity_kind, low_uuid, high_uuid) WHERE delete_at IS NULL -- uq_duplicate_pairs_entities:
+%%   at most one live card per pair
+%% INDEX: ix_duplicate_pairs_group (duplicate_group_uuid), ix_duplicate_pairs_status (status) WHERE delete_at IS NULL
+users ||--o{ duplicate_pairs : "reviewed"
+
+dedup_audit_events {
+    uuid uuid PK
+    text entity_kind "ticket / ticket_task / station"
+    text event_type "hint_shown, ignored_by_submitter, suggested, confirmed, rejected, merged, ..."
+    uuid pair_uuid FK "nullable, FK to duplicate_pairs"
+    uuid duplicate_group_uuid "nullable, slow layer, no FK yet"
+    uuid primary_uuid "nullable, the entity the hint pointed at; no FK"
+    uuid duplicate_uuid "nullable, the entity created anyway; NULL when the hint was taken; no FK"
+    uuid actor_uuid FK "nullable, FK to users"
+    text source_layer "fast / slow / manual / system"
+    text decision_reason "nullable"
+    jsonb evidence "nullable"
+    text engine_version "nullable, NULL on non-engine events such as manual_note"
+    jsonb before_state "nullable"
+    jsonb after_state "nullable"
+    jsonb affected_refs "nullable"
+    boolean reversible "default true"
+    timestamp created_at
+}
+%% Append-only. A hint_shown event with no later ignored_by_submitter means the submitter
+%% took the hint; it is the only record of that.
+%% INDEX: ix_dedup_audit_events_pair (pair_uuid), ix_dedup_audit_events_group (duplicate_group_uuid)
+duplicate_pairs ||--o{ dedup_audit_events : "decided"
+users ||--o{ dedup_audit_events : "acted"
+```
+
+Candidate lookup filters on `ST_DWithin(<geography>, ..., metres)`, so the same migration adds
+`ix_base_geometries_geography` (GIST on `geometry::geography`, for tasks via their ticket) and
+`ix_base_geometries_centroid_geography` (GIST on `ST_Centroid(geometry)::geography`, for
+stations) to `base_geometries`.
+
+## Keyword search columns
+
+Every searchable table carries `search_text`, a PostgreSQL `GENERATED ALWAYS AS ... STORED`
+column concatenating that table's searchable fields, indexed with a `gin_trgm_ops` GIN
+index. The database therefore requires the **`pg_trgm`** extension
+(`CREATE EXTENSION IF NOT EXISTS pg_trgm`, migration `f2b7c9d4e0a3`).
+
+- Trigram matching rather than `tsvector` because PostgreSQL full-text search does not
+  segment Chinese — 「花蓮縣光復鄉」 becomes one token and searching 「光復」 finds nothing
+ .
+- The fields feeding each column are a **positive list**: PII (`contact_*`) and
+  free-text notes (`comment` / `progress_note` / `pole_note`) never enter the index.
+- Long text is truncated at 500 characters so index cost stays bounded.
+
+The generation expressions live in `app/models/*.py` (`Computed(...)`) and in the migration;
+`tests/test_search_schema.py::EXPECTED_SOURCE_COLUMNS` fails if the two drift apart.

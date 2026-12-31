@@ -1,0 +1,15 @@
+.venv/
+.db/
+.pytest_cache/
+.ruff_cache/
+.git/
+__pycache__/
+*.pyc
+.env
+.env.*
+!.env.example
+docker-compose.override.yml
+scripts/smoke_email.py
+note/
+docs/
+scripts/seed_fake_notifications.py

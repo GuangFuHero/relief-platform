@@ -1,0 +1,48 @@
+{
+  "name": "@rescue-frontend/modules",
+  "version": "0.0.1",
+  "private": true,
+  "exports": {
+    ".": "./src/index.ts",
+    "./briefing": "./src/briefing/index.ts",
+    "./invite": "./src/role-request/invite-entry.ts",
+    "./members": "./src/admin/members/index.ts",
+    "./session": "./src/session/index.ts",
+    "./server": "./src/server.ts",
+    "./document": "./src/document-layout.tsx",
+    "./content-security-policy": "./src/http/content-security-policy.js",
+    "./zod-jitless": "./src/http/zod-jitless.ts"
+  },
+  "dependencies": {
+    "@emotion/react": "^11.14.0",
+    "@emotion/styled": "^11.14.1",
+    "@mui/material": "^9.0.0",
+    "@mui/material-nextjs": "^9.0.1",
+    "@rescue-frontend/data-access": "workspace:*",
+    "@rescue-frontend/ui": "workspace:*",
+    "@tanstack/react-query": "^5.90.0",
+    "@tanstack/react-table": "^9.2.4",
+    "@urql/next": "^2.0.0",
+    "date-fns": "^4.4.0",
+    "google-libphonenumber": "^3.2.44",
+    "graphql": "^16.13.2",
+    "h3-js": "^4.5.0",
+    "input-otp": "^1.5.0",
+    "leaflet": "^1.9.4",
+    "leaflet.markercluster": "^1.5.3",
+    "lucide-react": "^0.577.0",
+    "next": "~16.4.6",
+    "plotly.js-dist-min": "4.1.1",
+    "qrcode-generator": "2.0.4",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "react-hook-form": "^7.76.0",
+    "sonner": "^2.0.7",
+    "urql": "^5.0.1",
+    "usehooks-ts": "^3.1.1",
+    "zod": "^4.6.6"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.lib.json"
+  }
+}

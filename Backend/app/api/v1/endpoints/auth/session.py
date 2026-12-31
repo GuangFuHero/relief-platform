@@ -1,0 +1,198 @@
+"""Session endpoints: password login, refresh-token rotation, and logout."""
+
+import logging
+
+from fastapi import APIRouter, Depends, Request, Response, status
+from fastapi.security import OAuth2PasswordRequestForm
+from redis.exceptions import RedisError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core import security
+from app.core.api_errors import ApiError, ErrorCode
+from app.core.config import settings
+from app.core.redis import get_redis
+from app.core.request_auth import authenticated_by_cookie
+from app.models.auth import User
+from app.repositories.active_identity_repository import active_identity_repository
+from app.repositories.session_repository import SessionRepository
+from app.schemas.auth import (
+    AccessTokenResponse,
+    RefreshRequest,
+    SwitchIdentityRequest,
+    TokenPair,
+)
+from app.services import auth_session
+
+from .deps import (
+    PASSWORD_SIGN_IN_BUCKET,
+    clear_cookies_if_cookie_authenticated,
+    get_rate_limiter,
+    issue_token_pair,
+)
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter()
+
+
+@router.post(
+    "/login",
+    response_model=TokenPair,
+    dependencies=[Depends(get_rate_limiter(5, 60, bucket=PASSWORD_SIGN_IN_BUCKET))],
+)
+async def login(
+    request: Request,
+    form_data: OAuth2PasswordRequestForm = Depends(),
+    db: AsyncSession = Depends(security.get_db),
+    redis=Depends(get_redis),
+):
+    """Email/phone + password login: contact → user → password identity → verify."""
+    user = await auth_session.authenticate_password(db, form_data.username, form_data.password)
+    await auth_session.record_login(db, user)
+    identity = None
+    if form_data.scopes:
+        # OAuth2PasswordRequestForm carries `scope`; the client passes the identity it
+        # remembers from last time here. An identity it no longer holds falls back
+        # to the default rather than erroring: a stale client-side memory is not a failure —
+        # and the response now says which identity it landed on, so that is observable.
+        #
+        # `scope` is OAuth2's authorization-scope list and this is not one; the trade-off is
+        # recorded in the rule rather than left as an intent comment. Only `scopes[0]` is
+        # read, by definition: this field carries one identity, not a list.
+        identity = await active_identity_repository.resolve(db, str(user.uuid), form_data.scopes[0])
+    if identity is None:
+        identity = await active_identity_repository.default_for_user(db, str(user.uuid))
+    return await issue_token_pair(redis, request, str(user.uuid), identity=identity)
+
+
+@router.post("/refresh", response_model=TokenPair, dependencies=[Depends(get_rate_limiter(10, 60))])
+async def refresh(
+    body: RefreshRequest,
+    db: AsyncSession = Depends(security.get_db),
+    redis=Depends(get_redis),
+):
+    """以 refresh token 換發新的 access token，並 rotate refresh token。
+
+    `body.identity`, when given, names the identity the new token acts as; otherwise the
+    session's own carries forward. See `auth_session.refresh_session` for the rest.
+    """
+    access_token, new_refresh, identity = await auth_session.refresh_session(
+        db, redis, body.refresh_token, body.identity
+    )
+    return TokenPair(
+        access_token=access_token,
+        refresh_token=new_refresh,
+        expires_in=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        identity=identity.to_view() if identity else None,
+    )
+
+
+@router.post(
+    "/switch-identity", response_model=AccessTokenResponse, dependencies=[Depends(get_rate_limiter(10, 60))]
+)
+async def switch_identity(
+    body: SwitchIdentityRequest,
+    request: Request,
+    session=Depends(security.get_current_session),
+    current_user: User = Depends(security.get_current_user),
+    db: AsyncSession = Depends(security.get_db),
+    redis=Depends(get_redis),
+):
+    """Act as a different identity you already hold; returns a re-signed access token.
+
+    The rules are in `auth_session.switch_identity`. Rate limited because it mints credentials,
+    as `login` and `refresh` do.
+
+    **Bearer only**. The answer carries the token in its body, which is exactly what
+    the browser's cookie keeps away from the page's scripts, so a request signed in by the
+    cookie is refused. A browser switches through `POST /auth/session/identity`.
+    """
+    if authenticated_by_cookie(request):
+        raise ApiError(
+            status_code=status.HTTP_403_FORBIDDEN,
+            code=ErrorCode.BEARER_TOKEN_REQUIRED,
+            detail="A browser switches identity through POST /auth/session/identity",
+        )
+    _user_uuid, sid = session
+    access_token, identity = await auth_session.switch_identity(db, redis, current_user, sid, body)
+    return AccessTokenResponse(
+        access_token=access_token,
+        expires_in=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        identity=identity.to_view(),
+    )
+
+
+@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
+async def logout(
+    session=Depends(security.get_current_session),
+    redis=Depends(get_redis),
+):
+    """Log out the CURRENT device only: revoke this session (its refresh token).
+
+    Idempotent: this endpoint asks for the end state "this device is signed out",
+    and a token whose session is already gone — a second logout, or one issued from a 401
+    interceptor — is asking for a state that already holds. `revoke_session` no-ops on a
+    session that is not there, so both cases answer 204. A token that never carried a `sid`
+    is the same case: there is nothing to revoke and nothing to report.
+
+    Use /auth/logout-all to sign out every device.
+    """
+    _user_uuid, sid = session
+    if not sid:
+        return
+    try:
+        await SessionRepository(redis).revoke_session(sid)
+    except RedisError as err:
+        # Fail closed and say so. Answering 204 here would tell the caller they are signed
+        # out when the session store never heard the request, which is the one lie a logout
+        # endpoint must not tell.
+        logger.exception("logout could not reach Redis (the session store)")
+        raise ApiError(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code=ErrorCode.SESSION_STORE_UNAVAILABLE,
+            detail="Session store is unavailable; you are not signed out",
+        ) from err
+
+
+@router.post("/logout-all", status_code=status.HTTP_204_NO_CONTENT)
+async def logout_all(
+    request: Request,
+    response: Response,
+    session=Depends(security.get_current_session),
+    redis=Depends(get_redis),
+):
+    """Log out EVERY device: revoke all of the user's sessions.
+
+    Idempotent for the same reason `logout` is, but it cannot simply revoke and let the
+    no-op handle it: unlike `logout`, this acts on sessions OTHER than the caller's. A token
+    whose own session has already been revoked must not reach them — otherwise an
+    intruder holding a stolen-then-revoked token can keep calling this to kick the victim out
+    of every session they create afterwards, for the rest of the token's 15 minutes. So the
+    caller's own session has to be live for this to revoke anything; when it is not, the
+    answer is still 204, because "every device is signed out" is what the caller asked for
+    and this token's own device already is.
+
+    A browser signed in by cookie has them cleared, on both 204s: either way its session is over.
+    """
+    _, sid = session
+    repo = SessionRepository(redis)
+    try:
+        live = await repo.get_session(sid) if sid is not None else None
+        if live is None:
+            clear_cookies_if_cookie_authenticated(request, response)
+            return
+        # The session record's own `user_uuid`, not the token's `sub`. Both claims
+        # are signed, so no path mints a mismatched pair today — but this is the endpoint
+        # that revokes EVERY session a uuid owns, which is the worst place to take the uuid
+        # on trust, and `_require_live_session` pins exactly this pairing for every other
+        # authenticated route (`security.py`). The rule moved this endpoint out from under
+        # that check; taking the uuid from the record puts the invariant back.
+        await repo.revoke_all_for_user(live["user_uuid"])
+    except RedisError as err:
+        logger.exception("logout-all could not reach Redis (the session store)")
+        raise ApiError(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code=ErrorCode.SESSION_STORE_UNAVAILABLE,
+            detail="Session store is unavailable; you are not signed out",
+        ) from err
+    clear_cookies_if_cookie_authenticated(request, response)

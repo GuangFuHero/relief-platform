@@ -1,0 +1,151 @@
+# One host behind a Cloudflare Tunnel: site, back office, backend, database and Redis.
+# Deploy: ./scripts/deploy.sh — NEVER `docker compose up` directly (skips backup/migrate/readiness; see DEPLOY.md)
+# db/redis publish NO host ports — reachable only on the internal docker network.
+# backend publishes :8000 on every interface: keep it closed in the host's firewall.
+services:
+  db:
+    # PostGIS + h3-pg. Built by deploy.sh step 5 with the other images, so a
+    # change to the Dockerfile reaches the VM on the next deploy.
+    build: ./docker/postgres-h3
+    image: disaster-postgres-h3:16-3.4
+    restart: unless-stopped
+    # Loopback-ONLY publish: reachable from the VM itself (and SSH tunnels) for DB inspection,
+    # never from the internet (binds 127.0.0.1, not 0.0.0.0).
+    ports:
+      - "127.0.0.1:5432:5432"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: postgres
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - app-network
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # appendonly: sessions/refresh/OTP survive restart & redeploy.
+    # noeviction: under memory pressure, error rather than silently drop auth keys.
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy noeviction
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - app-network
+
+  backend:
+    build: .
+    image: disaster-backend:latest
+    restart: unless-stopped
+    # No --reload, no source bind-mount: uses the Dockerfile CMD (uvicorn app.main:app :8000).
+    env_file:
+      - .env
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - app-network
+
+  # Notification retention: soft-deletes notifications read >30d ago or created
+  # >90d ago.
+  #
+  # A sleep loop rather than host cron or a systemd timer: the schedule then lives in the
+  # repo and ships with the deploy that ships the code, and there is no VM-local state to
+  # forget when the box is rebuilt. The trade-off is that the interval restarts with the
+  # container, so run time drifts across redeploys — acceptable for an age-based policy
+  # measured in days. Reuses the backend image; no build of its own.
+  retention:
+    image: disaster-backend:latest
+    restart: unless-stopped
+    env_file:
+      - .env
+    # The loop must swallow failures: a crashed run should log and retry tomorrow, not
+    # leave the container dead and the policy silently off again.
+    command: >
+      sh -c 'while true; do
+        python scripts/run_retention_cleanup.py || echo "[retention] run failed, retrying next cycle";
+        sleep 86400;
+      done'
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - app-network
+
+  # The site. Built from the same Dockerfile as `admin`, with APP=demo.
+  frontend:
+    build:
+      context: ../Frontend
+      args:
+        APP: demo
+        # `next build` bakes it into the site's /admin/* redirect (Frontend/Dockerfile), so it is a build
+        # arg, not runtime env. Interpolated from .env, which gen_env fills from deploy-config.staging.env.
+        ADMIN_APP_URL: ${ADMIN_APP_URL:?set ADMIN_APP_URL in scripts/deploy-config.staging.env}
+    image: disaster-frontend:latest
+    restart: unless-stopped
+    # .env.frontend only — backend DB/JWT secrets are NOT exposed to this public-facing container.
+    env_file:
+      - .env.frontend
+    # No host port: reached only via cloudflared on the internal docker network.
+    expose:
+      - "3000"
+    depends_on:
+      - backend
+    networks:
+      - app-network
+
+  # The back office (管理平台). It signs in through the backend's cookies, as the site does, and holds no
+  # secret, so it reads the committed non-secret config as it is: not a generated file, and not
+  # .env.frontend, which carries the tunnel token.
+  admin:
+    build:
+      context: ../Frontend
+      args:
+        APP: admin
+    image: disaster-admin:latest
+    restart: unless-stopped
+    env_file:
+      - scripts/deploy-config.staging.env
+    expose:
+      - "3000"
+    depends_on:
+      - backend
+    networks:
+      - app-network
+
+  # Cloudflare Tunnel: outbound-only connection to Cloudflare's edge — no inbound ports on
+  # the VM, free HTTPS. Public hostnames staging.example.com -> http://frontend:3000 and
+  # admin-staging.example.com -> http://admin:3000 are set in the Zero Trust dashboard.
+  # TUNNEL_TOKEN comes from .env.frontend (gen_env → Secret Manager).
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    env_file:
+      - .env.frontend
+    depends_on:
+      - frontend
+    networks:
+      - app-network
+
+volumes:
+  pgdata:
+  redisdata:
+
+networks:
+  app-network:
+    driver: bridge

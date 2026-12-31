@@ -1,0 +1,44 @@
+.serena/
+
+# Playwright MCP screenshots (test artifacts)
+.playwright-mcp/
+
+/disaster-map
+
+openspec
+
+# Local editor settings
+.vscode/
+.zed/
+Frontend/.vscode/
+
+# Local workflow tooling
+.github/prompts/
+.github/skills/
+
+# Backend local runtime data
+Backend/.db/
+memory/
+.handoff/
+.idea/
+memory/
+.handoff/
+.idea/
+.local/
+.vscode/
+.pytest_cache/
+.claude/
+.db/
+.venv/
+
+# JS deps / build only — the Frontend workspace itself is tracked (PRs 15-18), so do NOT
+# ignore Frontend/ or new frontend files silently vanish from `git status`.
+node_modules/
+.nx/
+
+# Agent / tooling scratch
+.multi-agent/
+.superpowers/
+
+.pi/
+.DS_Store

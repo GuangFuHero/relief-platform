@@ -1,0 +1,64 @@
+export interface StationFitInput {
+  /** The filters the shown stations were picked by, as one string. */
+  filtersKey: string;
+  /** The filters last framed, or left alone on purpose; null until the map first settles. */
+  framedKey: string | null;
+  /** The stations for `filtersKey` are still being read. */
+  loading: boolean;
+  /** The map opened where this browser last left it. */
+  restored: boolean;
+  /**
+   * These filters came with the page, by a link or a reload, and differ from those the map last
+   * showed: it frames them even where it was left.
+   */
+  arrivedWithNewFilters: boolean;
+  /** A station is selected: the view follows it instead. */
+  selected: boolean;
+  /** Shown stations that have a point. */
+  pointCount: number;
+}
+
+/**
+ * `frame`: fit the stations and count these filters as handled. `keep`: count them as handled and
+ * leave the view. `wait`: do nothing yet.
+ */
+export type StationFitStep = 'frame' | 'keep' | 'wait';
+
+/**
+ * Whether the station map frames its stations now.
+ *
+ * Only a change of filters frames again, and a link or a reload bringing other filters than the map
+ * last showed is one. The design compares the filtered stations themselves,
+ * but its data never changes on its own; here the list is read again after every add, edit or
+ * delete, and freshness moves with the clock, so comparing stations would pull the map back each
+ * time — and the first read after opening where the map was left would count as a change.
+ */
+export function decideStationFit({
+  filtersKey,
+  framedKey,
+  loading,
+  restored,
+  arrivedWithNewFilters,
+  selected,
+  pointCount,
+}: StationFitInput): StationFitStep {
+  if (loading || framedKey === filtersKey) {
+    return 'wait';
+  }
+
+  // Opened where it was left: the first stations do not move it.
+  if (framedKey === null && restored && !arrivedWithNewFilters) {
+    return 'keep';
+  }
+
+  // Nothing to frame yet: the first stations to arrive under these filters still frame.
+  if (pointCount === 0) {
+    return 'wait';
+  }
+
+  if (selected) {
+    return 'keep';
+  }
+
+  return 'frame';
+}
